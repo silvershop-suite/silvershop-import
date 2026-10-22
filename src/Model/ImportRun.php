@@ -20,10 +20,10 @@ use SilverStripe\ORM\FieldType\DBDatetime;
  * @property string $Mode
  * @property string $StartedAt
  * @property string $FinishedAt
- * @property int    $Created
- * @property int    $Updated
- * @property int    $Skipped
- * @property int    $Failed
+ * @property int    $NumCreated
+ * @property int    $NumUpdated
+ * @property int    $NumSkipped
+ * @property int    $NumFailed
  * @property string $Status
  * @property string $TriggeredBy
  * @property string $Summary
@@ -51,10 +51,10 @@ class ImportRun extends DataObject
         'Mode' => "Enum('full,delta,dryrun','full')",
         'StartedAt' => 'Datetime',
         'FinishedAt' => 'Datetime',
-        'Created' => 'Int',
-        'Updated' => 'Int',
-        'Skipped' => 'Int',
-        'Failed' => 'Int',
+        'NumCreated' => 'Int',
+        'NumUpdated' => 'Int',
+        'NumSkipped' => 'Int',
+        'NumFailed' => 'Int',
         'Status' => "Enum('Running,Success,PartialFailure,Failed,Aborted','Running')",
         'TriggeredBy' => "Enum('manual,cron,webhook','manual')",
         'Summary' => 'Text',
@@ -85,10 +85,10 @@ class ImportRun extends DataObject
         'Profile.Title' => 'Profile',
         'Domain' => 'Domain',
         'Mode' => 'Mode',
-        'Created' => 'Created',
-        'Updated' => 'Updated',
-        'Skipped' => 'Skipped',
-        'Failed' => 'Failed',
+        'NumCreated' => 'Created',
+        'NumUpdated' => 'Updated',
+        'NumSkipped' => 'Skipped',
+        'NumFailed' => 'Failed',
         'Status' => 'Status',
     ];
 
@@ -125,8 +125,8 @@ class ImportRun extends DataObject
         $this->FinishedAt = (string) DBDatetime::now()->getValue();
         if ($status !== null) {
             $this->Status = $status;
-        } elseif ((int) $this->Failed > 0) {
-            $this->Status = ((int) $this->Created + (int) $this->Updated) > 0
+        } elseif ((int) $this->NumFailed > 0) {
+            $this->Status = ((int) $this->NumCreated + (int) $this->NumUpdated) > 0
                 ? self::STATUS_PARTIAL
                 : self::STATUS_FAILED;
         } else {

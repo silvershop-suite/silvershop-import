@@ -18,8 +18,11 @@ use SilverShop\Import\Support\RecordStatus;
 use SilverShop\Import\Support\WriteMode;
 use SilverShop\Model\Variation\Variation;
 use SilverShop\Page\Product;
+use SilverStripe\Control\HTTPRequest;
+use SilverStripe\Control\Session;
 use SilverStripe\Core\Config\Configurable;
 use SilverStripe\Core\Injector\Injectable;
+use SilverStripe\Core\Injector\Injector;
 use SilverStripe\ORM\DataObject;
 use Throwable;
 
@@ -89,6 +92,8 @@ class ImportEngine
             ? ImportRun::MODE_DRYRUN
             : ($context->isFullPull() ? ImportRun::MODE_FULL : ImportRun::MODE_DELTA);
 
+        $this->ensureSessionContext();
+
         $run = ImportRun::begin($profile, $context->domain, $mode, $context->triggeredBy);
         $run->write();
 
@@ -128,6 +133,29 @@ class ImportEngine
         $run->finish(null, $this->summarise($run, $staged));
 
         return $run;
+    }
+
+    /**
+     * Ensure a request + session exist before writing buyables. SilverShop's write hooks reach price /
+     * currency code ({@code sellingPrice()} → {@code ShopTools::getSession()}), which needs an
+     * {@link HTTPRequest} with a {@link Session}; in a bare CLI / queued-job context there is none, so
+     * Injector tries to construct an HTTPRequest with no arguments and throws. Register a minimal one when
+     * absent; leave a real HTTP request untouched.
+     */
+    private function ensureSessionContext(): void
+    {
+        try {
+            $request = Injector::inst()->get(HTTPRequest::class);
+            if ($request instanceof HTTPRequest && $request->getSession() instanceof Session) {
+                return;
+            }
+        } catch (Throwable $e) {
+            // No request registered (CLI) — fall through and create one.
+        }
+
+        $request = new HTTPRequest('GET', '/');
+        $request->setSession(new Session([]));
+        Injector::inst()->registerService($request, HTTPRequest::class);
     }
 
     /**
@@ -189,7 +217,7 @@ class ImportEngine
             }
         }
 
-        $run->Skipped = (int) $run->Skipped + $skippedUnchanged;
+        $run->NumSkipped = (int) $run->NumSkipped + $skippedUnchanged;
         $this->pendingCursor = $maxTimestamp;
 
         return $seen;
@@ -285,7 +313,7 @@ class ImportEngine
                 $row->markApplied($existing);
                 $row->write();
             }
-            $run->Updated = (int) $run->Updated + 1;
+            $run->NumUpdated = (int) $run->NumUpdated + 1;
             $this->logLine($run, $row, ImportRunLine::ACTION_UPDATE, $before, $this->snapshot($existing, $resolved), '', $context->dryRun);
 
             return;
@@ -309,7 +337,7 @@ class ImportEngine
             $row->markApplied($new);
             $row->write();
         }
-        $run->Created = (int) $run->Created + 1;
+        $run->NumCreated = (int) $run->NumCreated + 1;
         $this->logLine($run, $row, ImportRunLine::ACTION_CREATE, '', $this->describe($resolved->fields), '', $context->dryRun);
     }
 
@@ -341,7 +369,7 @@ class ImportEngine
             $row->markApplied($buyable);
             $row->write();
         }
-        $run->Updated = (int) $run->Updated + 1;
+        $run->NumUpdated = (int) $run->NumUpdated + 1;
         $this->logLine($run, $row, ImportRunLine::ACTION_UPDATE, '', 'Quantity=' . $qty, '', $context->dryRun);
     }
 
@@ -440,7 +468,7 @@ class ImportEngine
             $row->Error = $error;
             $row->write();
         }
-        $run->Failed = (int) $run->Failed + 1;
+        $run->NumFailed = (int) $run->NumFailed + 1;
         $this->logLine($run, $row, ImportRunLine::ACTION_FAIL, '', '', $error, $dryRun);
     }
 
@@ -450,7 +478,7 @@ class ImportEngine
             $row->Status = RecordStatus::SKIPPED;
             $row->write();
         }
-        $run->Skipped = (int) $run->Skipped + 1;
+        $run->NumSkipped = (int) $run->NumSkipped + 1;
         $this->logLine($run, $row, ImportRunLine::ACTION_SKIP, '', '', '', $dryRun);
     }
 
@@ -527,10 +555,10 @@ class ImportEngine
         return sprintf(
             'Staged %d; created %d, updated %d, skipped %d, failed %d.',
             $staged,
-            (int) $run->Created,
-            (int) $run->Updated,
-            (int) $run->Skipped,
-            (int) $run->Failed
+            (int) $run->NumCreated,
+            (int) $run->NumUpdated,
+            (int) $run->NumSkipped,
+            (int) $run->NumFailed
         );
     }
 }
