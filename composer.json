@@ -30,7 +30,7 @@
     },
     "suggest": {
         "silvershop-suite/import-excel": "The spreadsheet (Excel/CSV/ODS) source connector + the export→correct→re-apply roundtrip — the MVP connector.",
-        "silvershop-suite/stock": "Per-warehouse stock write target (ProductWarehouseStock); without it the engine still imports products/prices.",
+        "silvershop/stock": "Per-warehouse stock write target (ProductWarehouseStock); without it the engine still imports products/prices.",
         "silvershop-suite/product-identity": "Validated GTIN/EAN keying (GtinValidator + getResolvedGtin) for the upsert resolver.",
         "silvershop-suite/catalog-data": "Normalised product VO, reused by connector catalogue export.",
         "silvershop-suite/ledger": "Immutable append-only ledger pattern the run log mirrors."

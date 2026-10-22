@@ -8,7 +8,7 @@ use SilverStripe\Core\Injector\Injectable;
 use SilverStripe\ORM\DataObject;
 
 /**
- * Guarded write to silvershop-suite/stock. Stock is always ERP-authoritative, so this overwrites the
+ * Guarded write to silvershop/stock. Stock is always ERP-authoritative, so this overwrites the
  * level directly — but only when the stock module is installed; the engine imports products/prices
  * without it. Goes through the buyable's own {@code setStockLevel()} (added by the stock module's
  * extension), which owns the warehouse/ProductWarehouseStock details.

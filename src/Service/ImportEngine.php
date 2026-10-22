@@ -347,7 +347,7 @@ class ImportEngine
     private function applyStock(ImportContext $context, ImportRun $run, ImportStagingRecord $row, ResolvedRecord $resolved): void
     {
         if (!$this->stock->available()) {
-            $this->fail($run, $row, 'Stock module (silvershop-suite/stock) is not installed.', $context->dryRun);
+            $this->fail($run, $row, 'Stock module (silvershop/stock) is not installed.', $context->dryRun);
 
             return;
         }

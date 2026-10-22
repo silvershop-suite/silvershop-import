@@ -77,7 +77,7 @@ The recurring job needs the queue processed by an OS cron (the standard queuedjo
 - `silvershop/core` ^6.2
 - `symbiote/silverstripe-queuedjobs` ^6
 
-Optional (guarded): `silvershop-suite/stock` (warehouse-stock write target),
+Optional (guarded): `silvershop/stock` (warehouse-stock write target),
 `silvershop-suite/product-identity` (GTIN keying), `silvershop-suite/catalog-data`,
 `silvershop-suite/ledger`.
 
