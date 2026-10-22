@@ -18,6 +18,7 @@ use SilverShop\Import\Support\RecordStatus;
 use SilverShop\Import\Support\WriteMode;
 use SilverShop\Model\Variation\Variation;
 use SilverShop\Page\Product;
+use SilverShop\Page\ProductCategory;
 use SilverStripe\Control\HTTPRequest;
 use SilverStripe\Control\Session;
 use SilverStripe\Core\Config\Configurable;
@@ -67,6 +68,10 @@ class ImportEngine
 
     private readonly StockWriter $stock;
 
+    private readonly CategoryResolver $categories;
+
+    private readonly BrandResolver $brands;
+
     /**
      * The newest source timestamp seen in the stage phase, carried to {@see self::updateCursor()}.
      */
@@ -76,10 +81,14 @@ class ImportEngine
         ?MappingResolver $mapping = null,
         ?BuyableResolver $buyables = null,
         ?StockWriter $stock = null,
+        ?CategoryResolver $categories = null,
+        ?BrandResolver $brands = null,
     ) {
         $this->mapping = $mapping ?? MappingResolver::create();
         $this->buyables = $buyables ?? BuyableResolver::create();
         $this->stock = $stock ?? StockWriter::create();
+        $this->categories = $categories ?? CategoryResolver::create();
+        $this->brands = $brands ?? BrandResolver::create();
     }
 
     /**
@@ -301,46 +310,78 @@ class ImportEngine
         $profile = $context->profile;
         $existing = $this->buyables->resolve($profile, $resolved->domain, $resolved->externalKey, $resolved->fields);
         $writeMode = (string) $profile->WriteMode;
+        $isCreate = !($existing instanceof DataObject);
 
-        if ($existing instanceof DataObject) {
-            if ($writeMode === WriteMode::ADD_ONLY) {
-                $this->skip($run, $row, $context->dryRun);
-
-                return;
-            }
-            $before = $this->snapshot($existing, $resolved);
-            if (!$context->dryRun) {
-                $this->writeOwnedFields($existing, $resolved, false);
-                $this->persistBuyable($existing);
-                $row->markApplied($existing);
-                $row->write();
-            }
-            $run->NumUpdated = (int) $run->NumUpdated + 1;
-            $this->logLine($run, $row, ImportRunLine::ACTION_UPDATE, $before, $this->snapshot($existing, $resolved), '', $context->dryRun);
-
-            return;
-        }
-
-        if ($writeMode === WriteMode::UPDATE_ONLY) {
+        // Write-mode gating.
+        if (!$isCreate && $writeMode === WriteMode::ADD_ONLY) {
             $this->skip($run, $row, $context->dryRun);
 
             return;
         }
+        if ($isCreate) {
+            if ($writeMode === WriteMode::UPDATE_ONLY) {
+                $this->skip($run, $row, $context->dryRun);
 
-        if ($class === Variation::class) {
-            // v1: creating a variation needs a resolvable parent product — not guessed here.
-            $this->fail($run, $row, 'Variation create is not supported in v1 (no resolvable parent product).', $context->dryRun);
+                return;
+            }
+            if ($class === Variation::class) {
+                // v1: creating a variation needs a resolvable parent product — not guessed here.
+                $this->fail($run, $row, 'Variation create is not supported in v1 (no resolvable parent product).', $context->dryRun);
+
+                return;
+            }
+        }
+
+        if ($context->dryRun) {
+            // Count + log the would-action; never resolve/create categories or brands in a dry-run.
+            if ($isCreate) {
+                $run->NumCreated = (int) $run->NumCreated + 1;
+                $this->logLine($run, $row, ImportRunLine::ACTION_CREATE, '', $this->describe($resolved->fields), '', true);
+            } else {
+                $run->NumUpdated = (int) $run->NumUpdated + 1;
+                $this->logLine($run, $row, ImportRunLine::ACTION_UPDATE, $this->snapshot($existing, $resolved), $this->describe($resolved->fields), '', true);
+            }
 
             return;
         }
 
-        if (!$context->dryRun) {
-            $new = $this->createProduct($resolved);
-            $row->markApplied($new);
-            $row->write();
+        $record = $existing instanceof DataObject ? $existing : Product::create();
+        $before = $isCreate ? '' : $this->snapshot($record, $resolved);
+
+        $this->writeOwnedFields($record, $resolved, $isCreate);
+
+        // Relations (Products only — variations inherit their product's category/brand). Primary category =
+        // the SiteTree parent (ParentID); brand = the guarded BrandID. Set before the write.
+        $category = $class === Product::class ? $this->resolveCategory($resolved, $isCreate) : null;
+        if ($category instanceof ProductCategory) {
+            $record->ParentID = (int) $category->ID;
+        } elseif ($isCreate && $class === Product::class) {
+            $record->ParentID = (int) static::config()->get('default_parent_id');
         }
-        $run->NumCreated = (int) $run->NumCreated + 1;
-        $this->logLine($run, $row, ImportRunLine::ACTION_CREATE, '', $this->describe($resolved->fields), '', $context->dryRun);
+        if ($class === Product::class) {
+            $this->applyBrand($record, $resolved, $isCreate);
+        }
+
+        $this->persistBuyable($record);
+
+        // Secondary category membership (needs the record ID), guarded against duplicate join rows.
+        if ($category instanceof ProductCategory && $record->hasMethod('ProductCategories')) {
+            $members = $record->ProductCategories();
+            if ((int) $members->filter('ID', $category->ID)->count() === 0) {
+                $members->add((int) $category->ID);
+            }
+        }
+
+        $row->markApplied($record);
+        $row->write();
+
+        if ($isCreate) {
+            $run->NumCreated = (int) $run->NumCreated + 1;
+            $this->logLine($run, $row, ImportRunLine::ACTION_CREATE, '', $this->describe($resolved->fields), '', false);
+        } else {
+            $run->NumUpdated = (int) $run->NumUpdated + 1;
+            $this->logLine($run, $row, ImportRunLine::ACTION_UPDATE, $before, $this->snapshot($record, $resolved), '', false);
+        }
     }
 
     /**
@@ -382,32 +423,65 @@ class ImportEngine
     private function writeOwnedFields(DataObject $record, ResolvedRecord $resolved, bool $isCreate): void
     {
         foreach ($resolved->fields as $field => $value) {
-            if (in_array($field, ['Quantity', 'Stock'], true)) {
+            // Pseudo-targets handled elsewhere (stock → applyStock; category/brand → relations).
+            if (in_array($field, ['Quantity', 'Stock', 'Category', 'Brand'], true)) {
                 continue;
             }
             if (!$record->hasDatabaseField($field)) {
                 continue;
             }
-            $ownership = $resolved->ownership[$field] ?? Ownership::IMPORT_ONCE;
-            $allowed = match ($ownership) {
-                Ownership::ERP_AUTHORITATIVE => true,
-                Ownership::IMPORT_ONCE => $isCreate,
-                default => false,
-            };
-            if ($allowed) {
+            if ($this->ownershipAllows($resolved, $field, $isCreate)) {
                 $record->setField($field, $value);
             }
         }
     }
 
-    private function createProduct(ResolvedRecord $resolved): Product
+    /**
+     * Whether a mapped target field may be written: ERP-authoritative always, import-once only on create,
+     * cms-owns never.
+     */
+    private function ownershipAllows(ResolvedRecord $resolved, string $field, bool $isCreate): bool
     {
-        $product = Product::create();
-        $product->ParentID = (int) static::config()->get('default_parent_id');
-        $this->writeOwnedFields($product, $resolved, true);
-        $this->persistBuyable($product);
+        $ownership = $resolved->ownership[$field] ?? Ownership::IMPORT_ONCE;
 
-        return $product;
+        return match ($ownership) {
+            Ownership::ERP_AUTHORITATIVE => true,
+            Ownership::IMPORT_ONCE => $isCreate,
+            default => false,
+        };
+    }
+
+    /**
+     * Resolve the product's category from a mapped `Category` field (a category name/title), honouring
+     * ownership. Returns null when unmapped, ownership-blocked, empty, or unresolvable.
+     */
+    private function resolveCategory(ResolvedRecord $resolved, bool $isCreate): ?ProductCategory
+    {
+        if (!isset($resolved->fields['Category']) || !$this->ownershipAllows($resolved, 'Category', $isCreate)) {
+            return null;
+        }
+        $name = is_scalar($resolved->fields['Category']) ? (string) $resolved->fields['Category'] : '';
+
+        return $name !== '' ? $this->categories->resolve($name) : null;
+    }
+
+    /**
+     * Set the product's brand from a mapped `Brand` field (a brand name), guarded on silvershop-suite/brands
+     * being installed + the BrandID field existing + ownership.
+     */
+    private function applyBrand(DataObject $record, ResolvedRecord $resolved, bool $isCreate): void
+    {
+        if (!isset($resolved->fields['Brand']) || !$this->brands->available() || !$record->hasDatabaseField('BrandID')) {
+            return;
+        }
+        if (!$this->ownershipAllows($resolved, 'Brand', $isCreate)) {
+            return;
+        }
+        $name = is_scalar($resolved->fields['Brand']) ? (string) $resolved->fields['Brand'] : '';
+        $brand = $name !== '' ? $this->brands->resolve($name) : null;
+        if ($brand !== null) {
+            $record->setField('BrandID', (int) $brand->ID);
+        }
     }
 
     /**

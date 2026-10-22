@@ -21,3 +21,14 @@ SilverShop\Import\Registry\ImportSourceRegistry:
 SilverShop\Import\Service\OwnershipResolver:
   fallback: import-once
   default_ownership: {}
+
+# A product's category + brand are set from mapped `Category` / `Brand` target fields carrying the NAME
+# (matched by Title, created when missing). Categories become the product's SiteTree parent (ParentID) +
+# a ProductCategories membership; brand sets BrandID (guarded on silvershop-suite/brands). New categories
+# are created under category_parent_id (0 = site root). Set create_missing: false to only link existing.
+SilverShop\Import\Service\CategoryResolver:
+  category_parent_id: 0
+  create_missing: true
+
+SilverShop\Import\Service\BrandResolver:
+  create_missing: true

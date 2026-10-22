@@ -13,6 +13,7 @@ use SilverShop\Import\Source\ImportContext;
 use SilverShop\Import\Source\SourceRecord;
 use SilverShop\Import\Tests\Fake\FakeImportSource;
 use SilverShop\Page\Product;
+use SilverShop\Page\ProductCategory;
 use SilverStripe\Core\Config\Config;
 use SilverStripe\Core\Injector\Injector;
 use SilverStripe\Dev\SapphireTest;
@@ -59,7 +60,13 @@ class ImportEngineTest extends SapphireTest
         $profile->Enabled = true;
         $profile->write();
 
-        $mappings = [['InternalItemID', 'InternalItemID', 'trim'], ['Title', 'Title', 'trim'], ['BasePrice', 'BasePrice', 'number']];
+        $mappings = [
+            ['InternalItemID', 'InternalItemID', 'trim'],
+            ['Title', 'Title', 'trim'],
+            ['BasePrice', 'BasePrice', 'number'],
+            ['Category', 'Category', 'trim'],
+            ['Brand', 'Brand', 'trim'],
+        ];
         foreach ($mappings as $i => [$src, $tgt, $tf]) {
             $mapping = FieldMapping::create();
             $mapping->ProfileID = $profile->ID;
@@ -123,5 +130,34 @@ class ImportEngineTest extends SapphireTest
         $fresh = Product::get()->byID($product->ID);
         $this->assertSame('Keep Me', $fresh->Title);
         $this->assertEqualsWithDelta(7.00, (float) $fresh->BasePrice, 0.001);
+    }
+
+    public function testAssignsCategoryByNameCreatingItWhenMissing(): void
+    {
+        // Category assignment is core (ProductCategory). The brand path is guarded on silvershop-suite/brands
+        // and is live-verified on the dev site (brands isn't a clean-room dep to avoid its search-facet dep).
+        $product = $this->makeProduct('REL-1', 'Relations', 5.00);
+        $this->primeSource([
+            new SourceRecord('REL-1', 'Product', [
+                'InternalItemID' => 'REL-1',
+                'Title' => 'Relations',
+                'Category' => 'Footwear',
+                // Brand present but no brands module here -> applyBrand() must no-op cleanly (no error).
+                'Brand' => 'Acme',
+            ]),
+        ]);
+
+        ImportEngine::create()->run(new ImportContext($this->makeProfile('full-erp'), 'Product'));
+
+        $fresh = Product::get()->byID($product->ID);
+
+        // Category created + set as the product's SiteTree parent and a ProductCategories member.
+        $category = ProductCategory::get()->filter('Title', 'Footwear')->first();
+        $this->assertInstanceOf(ProductCategory::class, $category);
+        $this->assertSame((int) $category->ID, (int) $fresh->ParentID);
+        $this->assertSame(1, (int) $fresh->ProductCategories()->filter('ID', $category->ID)->count());
+
+        // Brand gracefully skipped without the brands module (no BrandID field, no error).
+        $this->assertFalse($fresh->hasDatabaseField('BrandID'));
     }
 }
