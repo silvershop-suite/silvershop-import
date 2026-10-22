@@ -120,7 +120,8 @@ class ImportEngine
         $seenKeys = $this->apply($context, $run);
 
         // Safety invariant: never retire missing records off an empty/failed full pull.
-        if (!$context->dryRun
+        if (
+            !$context->dryRun
             && $context->isFullPull()
             && $staged > 0
             && $profile->MissingPolicy !== MissingPolicy::NONE
@@ -189,7 +190,8 @@ class ImportEngine
                 'Domain' => $record->domain,
             ])->first();
 
-            if ($row instanceof ImportStagingRecord
+            if (
+                $row instanceof ImportStagingRecord
                 && $row->PayloadHash === $hash
                 && $row->Status === RecordStatus::APPLIED
             ) {
