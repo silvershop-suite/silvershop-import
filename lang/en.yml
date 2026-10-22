@@ -1,0 +1,23 @@
+en:
+  SilverShop\Import\Admin\ImportAdmin:
+    MENUTITLE: 'Imports'
+  SilverShop\Import\Job\ImportSyncJob:
+    TITLE: 'Import sync (profile {id}, {domain})'
+  SilverShop\Import\Model\ImportProfile:
+    SINGULARNAME: 'Import profile'
+    PLURALNAME: 'Import profiles'
+  SilverShop\Import\Model\FieldMapping:
+    SINGULARNAME: 'Field mapping'
+    PLURALNAME: 'Field mappings'
+  SilverShop\Import\Model\ImportRun:
+    SINGULARNAME: 'Import run'
+    PLURALNAME: 'Import runs'
+  SilverShop\Import\Model\ImportRunLine:
+    SINGULARNAME: 'Import run line'
+    PLURALNAME: 'Import run lines'
+  SilverShop\Import\Model\ImportStagingRecord:
+    SINGULARNAME: 'Staging record'
+    PLURALNAME: 'Staging records'
+  SilverShop\Import\Model\ImportCursor:
+    SINGULARNAME: 'Import cursor'
+    PLURALNAME: 'Import cursors'

@@ -1,0 +1,69 @@
+{
+    "name": "silvershop-suite/import",
+    "description": "Channel-agnostic import engine for SilverShop (CMS 6): a two-phase stage→apply pipeline (upsert by SKU/GTIN, delta/scheduled sync on queuedjobs, dry-run, declarable per-field validation, field-level source-of-truth ownership, immutable run log) that thin per-system connectors (e.g. silvershop-suite/import-excel, silvershop-suite/connector-k3) plug into without the core knowing any system specifics.",
+    "type": "silverstripe-vendormodule",
+    "keywords": ["silverstripe", "silvershop", "ecommerce", "import", "sync", "catalogue", "stock", "erp", "pim"],
+    "license": "BSD-3-Clause",
+    "authors": [
+        {
+            "name": "Remy Vaartjes",
+            "email": "remy@xd.nl",
+            "role": "Lead developer"
+        },
+        {
+            "name": "SilverShop-Suite Contributors"
+        }
+    ],
+    "require": {
+        "php": "^8.3",
+        "silverstripe/framework": "^6.0",
+        "silverstripe/cms": "^6.0",
+        "silverstripe/admin": "^3.0",
+        "silvershop/core": "^6.2",
+        "symbiote/silverstripe-queuedjobs": "^6"
+    },
+    "require-dev": {
+        "cambis/silverstan": "^2.1",
+        "silverstripe/recipe-testing": "^4",
+        "silverstripe/sqlite3": "^4",
+        "squizlabs/php_codesniffer": "^3.0"
+    },
+    "suggest": {
+        "silvershop-suite/import-excel": "The spreadsheet (Excel/CSV/ODS) source connector + the export→correct→re-apply roundtrip — the MVP connector.",
+        "silvershop-suite/stock": "Per-warehouse stock write target (ProductWarehouseStock); without it the engine still imports products/prices.",
+        "silvershop-suite/product-identity": "Validated GTIN/EAN keying (GtinValidator + getResolvedGtin) for the upsert resolver.",
+        "silvershop-suite/catalog-data": "Normalised product VO, reused by connector catalogue export.",
+        "silvershop-suite/ledger": "Immutable append-only ledger pattern the run log mirrors."
+    },
+    "scripts": {
+        "test": "vendor/bin/phpunit",
+        "stan": "vendor/bin/phpstan analyse --configuration=phpstan.neon --memory-limit=-1",
+        "lint": "vendor/bin/phpcs",
+        "lint:fix": "vendor/bin/phpcbf"
+    },
+    "config": {
+        "allow-plugins": {
+            "composer/installers": true,
+            "silverstripe/recipe-plugin": true,
+            "silverstripe/vendor-plugin": true,
+            "php-http/discovery": true
+        }
+    },
+    "extra": {
+        "branch-alias": {
+            "dev-main": "1.x-dev"
+        }
+    },
+    "autoload": {
+        "psr-4": {
+            "SilverShop\\Import\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "SilverShop\\Import\\Tests\\": "tests/php/"
+        }
+    },
+    "prefer-stable": true,
+    "minimum-stability": "dev"
+}

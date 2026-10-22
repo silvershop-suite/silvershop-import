@@ -1,0 +1,23 @@
+---
+Name: silvershop-import
+---
+# The core import engine ships NO connector: a fresh install imports nothing until a connector module
+# (e.g. silvershop-suite/import-excel) registers a source here and a profile enables it. A connector
+# appends its own key in its own _config, so this stays empty in the core.
+SilverShop\Import\Registry\ImportSourceRegistry:
+  sources: {}
+  enabled_sources: []
+
+# Project-wide default field ownership (the layered source-of-truth resolution, most-specific wins:
+# per-FieldMapping [CMS] -> ImportProfile preset -> THIS map -> shipped fallback). Each entry is a
+# target field => erp-authoritative | import-once | cms-owns. Anything unlisted uses `fallback`.
+#
+# Shipped fallback is do-no-harm: every catalogue field is `import-once` (seed on create, never
+# overwrite a human's web edit). Stock is ALWAYS erp-authoritative regardless of this map (it is the
+# point of a sync). Set a project-wide policy by listing fields, e.g.:
+#   default_ownership:
+#     BasePrice: erp-authoritative
+#     Title: erp-authoritative
+SilverShop\Import\Service\OwnershipResolver:
+  fallback: import-once
+  default_ownership: {}
