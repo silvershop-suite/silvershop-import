@@ -72,6 +72,8 @@ class ImportEngine
 
     private readonly BrandResolver $brands;
 
+    private readonly AttributeResolver $attributes;
+
     /**
      * The newest source timestamp seen in the stage phase, carried to {@see self::updateCursor()}.
      */
@@ -83,12 +85,14 @@ class ImportEngine
         ?StockWriter $stock = null,
         ?CategoryResolver $categories = null,
         ?BrandResolver $brands = null,
+        ?AttributeResolver $attributes = null,
     ) {
         $this->mapping = $mapping ?? MappingResolver::create();
         $this->buyables = $buyables ?? BuyableResolver::create();
         $this->stock = $stock ?? StockWriter::create();
         $this->categories = $categories ?? CategoryResolver::create();
         $this->brands = $brands ?? BrandResolver::create();
+        $this->attributes = $attributes ?? AttributeResolver::create();
     }
 
     /**
@@ -318,18 +322,10 @@ class ImportEngine
 
             return;
         }
-        if ($isCreate) {
-            if ($writeMode === WriteMode::UPDATE_ONLY) {
-                $this->skip($run, $row, $context->dryRun);
+        if ($isCreate && $writeMode === WriteMode::UPDATE_ONLY) {
+            $this->skip($run, $row, $context->dryRun);
 
-                return;
-            }
-            if ($class === Variation::class) {
-                // v1: creating a variation needs a resolvable parent product — not guessed here.
-                $this->fail($run, $row, 'Variation create is not supported in v1 (no resolvable parent product).', $context->dryRun);
-
-                return;
-            }
+            return;
         }
 
         if ($context->dryRun) {
@@ -345,6 +341,14 @@ class ImportEngine
             return;
         }
 
+        // Creating a variation: resolve/create the parent product (by ProductSKU) and build its axes — the
+        // product grouping key is the shared SKU, the variant keys on its own GTIN.
+        if ($isCreate && $class === Variation::class) {
+            $this->createVariation($run, $row, $resolved);
+
+            return;
+        }
+
         $record = $existing instanceof DataObject ? $existing : Product::create();
         $before = $isCreate ? '' : $this->snapshot($record, $resolved);
 
@@ -352,9 +356,9 @@ class ImportEngine
 
         // Relations (Products only — variations inherit their product's category/brand). Primary category =
         // the SiteTree parent (ParentID); brand = the guarded BrandID. Set before the write.
-        $category = $class === Product::class ? $this->resolveCategory($resolved, $isCreate) : null;
-        if ($category instanceof ProductCategory) {
-            $record->ParentID = (int) $category->ID;
+        $categories = $class === Product::class ? $this->resolveCategories($resolved, $isCreate) : [];
+        if ($categories !== []) {
+            $record->ParentID = (int) $categories[0]->ID;
         } elseif ($isCreate && $class === Product::class) {
             $record->ParentID = (int) static::config()->get('default_parent_id');
         }
@@ -364,11 +368,13 @@ class ImportEngine
 
         $this->persistBuyable($record);
 
-        // Secondary category membership (needs the record ID), guarded against duplicate join rows.
-        if ($category instanceof ProductCategory && $record->hasMethod('ProductCategories')) {
+        // Category memberships (need the record ID), guarded against duplicate join rows.
+        if ($categories !== [] && $record->hasMethod('ProductCategories')) {
             $members = $record->ProductCategories();
-            if ((int) $members->filter('ID', $category->ID)->count() === 0) {
-                $members->add((int) $category->ID);
+            foreach ($categories as $category) {
+                if ((int) $members->filter('ID', $category->ID)->count() === 0) {
+                    $members->add((int) $category->ID);
+                }
             }
         }
 
@@ -417,6 +423,67 @@ class ImportEngine
     }
 
     /**
+     * Create a variation: resolve (or create) the parent product by the mapped `ProductSKU`, create the
+     * variation under it (keyed by its own GTIN via the mapped fields), and build its attribute axes from
+     * the Option* fields. The parent is created minimally when absent — its own product row, if the feed
+     * has one, enriches Title/price/etc. A lone product with no variant rows stays a simple product; a
+     * variation is only ever created from a Variation-domain record.
+     */
+    private function createVariation(ImportRun $run, ImportStagingRecord $row, ResolvedRecord $resolved): void
+    {
+        $parentSku = isset($resolved->fields['ProductSKU']) && is_scalar($resolved->fields['ProductSKU'])
+            ? trim((string) $resolved->fields['ProductSKU'])
+            : '';
+        if ($parentSku === '') {
+            $this->fail($run, $row, 'Variation needs a mapped ProductSKU to resolve its parent product.', false);
+
+            return;
+        }
+
+        $product = $this->resolveOrCreateProduct($parentSku);
+
+        $variation = Variation::create();
+        $variation->ProductID = (int) $product->ID;
+        $this->writeOwnedFields($variation, $resolved, true);
+        if ((string) $variation->InternalItemID === '') {
+            $variation->InternalItemID = $parentSku;
+        }
+        $variation->write();
+
+        foreach ($this->attributes->axesFrom($resolved->fields) as [$type, $value]) {
+            if ((int) $product->VariationAttributeTypes()->filter('ID', $type->ID)->count() === 0) {
+                $product->VariationAttributeTypes()->add((int) $type->ID);
+            }
+            if ((int) $variation->AttributeValues()->filter('ID', $value->ID)->count() === 0) {
+                $variation->AttributeValues()->add((int) $value->ID);
+            }
+        }
+
+        $row->markApplied($variation);
+        $row->write();
+        $run->NumCreated = (int) $run->NumCreated + 1;
+        $this->logLine($run, $row, ImportRunLine::ACTION_CREATE, '', $this->describe($resolved->fields), '', false);
+    }
+
+    /**
+     * Find a product by SKU (InternalItemID), or create a minimal published one under the default parent.
+     */
+    private function resolveOrCreateProduct(string $sku): Product
+    {
+        $product = Product::get()->filter('InternalItemID', $sku)->first();
+        if ($product instanceof Product) {
+            return $product;
+        }
+        $product = Product::create();
+        $product->InternalItemID = $sku;
+        $product->Title = $sku;
+        $product->ParentID = (int) static::config()->get('default_parent_id');
+        $this->persistBuyable($product);
+
+        return $product;
+    }
+
+    /**
      * Write the mapped fields onto a record honouring ownership: ERP-authoritative always; import-once only
      * on create; cms-owns never. Non-database fields and the stock pseudo-fields are skipped.
      */
@@ -455,14 +522,20 @@ class ImportEngine
      * Resolve the product's category from a mapped `Category` field (a category name/title), honouring
      * ownership. Returns null when unmapped, ownership-blocked, empty, or unresolvable.
      */
-    private function resolveCategory(ResolvedRecord $resolved, bool $isCreate): ?ProductCategory
+    /**
+     * Resolve the product's categories from a mapped `Category` field — a ` > `-joined path, or several
+     * `|`-separated paths — honouring ownership. The first leaf is the primary (ParentID); all are memberships.
+     *
+     * @return array<int, ProductCategory>
+     */
+    private function resolveCategories(ResolvedRecord $resolved, bool $isCreate): array
     {
         if (!isset($resolved->fields['Category']) || !$this->ownershipAllows($resolved, 'Category', $isCreate)) {
-            return null;
+            return [];
         }
-        $name = is_scalar($resolved->fields['Category']) ? (string) $resolved->fields['Category'] : '';
+        $value = is_scalar($resolved->fields['Category']) ? (string) $resolved->fields['Category'] : '';
 
-        return $name !== '' ? $this->categories->resolve($name) : null;
+        return $value !== '' ? $this->categories->resolvePaths($value) : [];
     }
 
     /**

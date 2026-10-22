@@ -8,3 +8,12 @@ parameters:
     treatPhpDocTypesAsCertain: false
     silverstan:
         includeTestOnly: true
+    ignoreErrors:
+        # Optional-class guards: the Brand / GtinValidator classes are suggest-only, so phpstan's view of
+        # the guard flips depending on whether the optional module is installed in the analysis env.
+        -
+            message: '#@var with type class-string#'
+            path: src/Service/BrandResolver.php
+        -
+            message: '#is_callable\(\) with array#'
+            path: src/Service/FieldValidator.php

@@ -23,12 +23,23 @@ SilverShop\Import\Service\OwnershipResolver:
   default_ownership: {}
 
 # A product's category + brand are set from mapped `Category` / `Brand` target fields carrying the NAME
-# (matched by Title, created when missing). Categories become the product's SiteTree parent (ParentID) +
-# a ProductCategories membership; brand sets BrandID (guarded on silvershop-suite/brands). New categories
-# are created under category_parent_id (0 = site root). Set create_missing: false to only link existing.
+# (matched by Title, created when missing). Brand sets BrandID (guarded on silvershop-suite/brands).
+# The `Category` value is a nested path `Men > Shoes > Running` (each level matched by Title under its
+# parent), and may hold several paths `Men > Shoes | Clearance`. The first leaf becomes the product's
+# SiteTree parent (ParentID); all leaves are ProductCategories memberships. New top-level nodes are
+# created under category_parent_id (0 = site root). Set create_missing: false to only link existing.
 SilverShop\Import\Service\CategoryResolver:
   category_parent_id: 0
   create_missing: true
+  path_separator: ' > '
+  paths_separator: '|'
 
 SilverShop\Import\Service\BrandResolver:
   create_missing: true
+
+# Variations: a Variation-domain profile creates/updates variations keyed by their unique GTIN (variants
+# share the product SKU, so key the profile on gtin). The parent product is resolved/created by a mapped
+# `ProductSKU` field; axes come from positional `Option1Name`/`Option1Value` .. up to max_axes (→ silvershop
+# AttributeType/AttributeValue, created when missing). GTIN keying needs silvershop-suite/product-identity.
+SilverShop\Import\Service\AttributeResolver:
+  max_axes: 3

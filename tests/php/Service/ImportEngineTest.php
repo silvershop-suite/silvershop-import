@@ -7,6 +7,7 @@ namespace SilverShop\Import\Tests\Service;
 use SilverShop\Import\Model\FieldMapping;
 use SilverShop\Import\Model\ImportProfile;
 use SilverShop\Import\Model\ImportRun;
+use SilverShop\Import\Model\ImportStagingRecord;
 use SilverShop\Import\Registry\ImportSourceRegistry;
 use SilverShop\Import\Service\ImportEngine;
 use SilverShop\Import\Source\ImportContext;
@@ -159,5 +160,102 @@ class ImportEngineTest extends SapphireTest
 
         // Brand gracefully skipped without the brands module (no BrandID field, no error).
         $this->assertFalse($fresh->hasDatabaseField('BrandID'));
+    }
+
+    public function testAssignsNestedAndMultipleCategoryPaths(): void
+    {
+        $product = $this->makeProduct('REL-2', 'Nested', 9.00);
+        $this->primeSource([
+            new SourceRecord('REL-2', 'Product', [
+                'InternalItemID' => 'REL-2',
+                'Title' => 'Nested',
+                'Category' => 'Men > Shoes | Clearance',
+            ]),
+        ]);
+
+        ImportEngine::create()->run(new ImportContext($this->makeProfile('full-erp'), 'Product'));
+
+        $men = ProductCategory::get()->filter(['Title' => 'Men', 'ParentID' => 0])->first();
+        $shoes = ProductCategory::get()->filter('Title', 'Shoes')->first();
+        $clearance = ProductCategory::get()->filter(['Title' => 'Clearance', 'ParentID' => 0])->first();
+        $this->assertInstanceOf(ProductCategory::class, $men);
+        $this->assertInstanceOf(ProductCategory::class, $shoes);
+        $this->assertInstanceOf(ProductCategory::class, $clearance);
+        // Tree: Shoes is a child of Men.
+        $this->assertSame((int) $men->ID, (int) $shoes->ParentID);
+
+        $fresh = Product::get()->byID($product->ID);
+        // Primary parent = first path's leaf (Shoes); both leaves are memberships.
+        $this->assertSame((int) $shoes->ID, (int) $fresh->ParentID);
+        $this->assertSame(2, (int) $fresh->ProductCategories()->count());
+        $this->assertSame(1, (int) $fresh->ProductCategories()->filter('ID', $shoes->ID)->count());
+        $this->assertSame(1, (int) $fresh->ProductCategories()->filter('ID', $clearance->ID)->count());
+    }
+
+    private function makeVariationProfile(): ImportProfile
+    {
+        $profile = ImportProfile::create();
+        $profile->Title = 'Variation test';
+        $profile->SourceKey = 'fake';
+        $profile->Domains = 'Variation';
+        $profile->WriteMode = 'upsert';
+        $profile->MissingPolicy = 'none';
+        $profile->KeyStrategy = 'gtin'; // variants share the SKU, so key on the unique GTIN
+        $profile->OwnershipPreset = 'full-erp';
+        $profile->Enabled = true;
+        $profile->write();
+
+        $mappings = [
+            ['ProductSKU', 'ProductSKU', 'trim'],
+            ['GTIN', 'GTIN', 'trim'],
+            ['Price', 'Price', 'number'],
+            ['Option1Name', 'Option1Name', 'trim'],
+            ['Option1Value', 'Option1Value', 'trim'],
+        ];
+        foreach ($mappings as $i => [$src, $tgt, $tf]) {
+            $mapping = FieldMapping::create();
+            $mapping->ProfileID = $profile->ID;
+            $mapping->Domain = 'Variation';
+            $mapping->SourceField = $src;
+            $mapping->TargetField = $tgt;
+            $mapping->Transform = $tf;
+            $mapping->Sort = $i;
+            $mapping->write();
+        }
+
+        return $profile;
+    }
+
+    public function testCreatesVariationsUnderParentKeyedByGtinWithAxes(): void
+    {
+        $product = $this->makeProduct('PARENT-1', 'Parent', 20.00);
+        // Valid EAN-13s (product-identity validates the check digit on write).
+        $this->primeSource([
+            new SourceRecord('4006381333931', 'Variation', ['ProductSKU' => 'PARENT-1', 'GTIN' => '4006381333931', 'Price' => '12.00', 'Option1Name' => 'Colour', 'Option1Value' => 'Red']),
+            new SourceRecord('4012345678901', 'Variation', ['ProductSKU' => 'PARENT-1', 'GTIN' => '4012345678901', 'Price' => '13.00', 'Option1Name' => 'Colour', 'Option1Value' => 'Blue']),
+        ]);
+        $profile = $this->makeVariationProfile();
+
+        $run = ImportEngine::create()->run(new ImportContext($profile, 'Variation'));
+        $diag = sprintf('created=%d failed=%d skipped=%d', (int) $run->NumCreated, (int) $run->NumFailed, (int) $run->NumSkipped);
+        $firstError = ImportStagingRecord::get()->filter('Status', 'Failed')->first();
+        if ($firstError) {
+            $diag .= ' | err=' . $firstError->Error;
+        }
+
+        $product = Product::get()->byID($product->ID);
+        // Two variations created under the one parent product, keyed by their distinct GTINs.
+        $this->assertSame(2, (int) $product->Variations()->count(), $diag);
+        // The Colour axis type was added to the product once.
+        $this->assertSame(1, (int) $product->VariationAttributeTypes()->filter('Name', 'Colour')->count());
+
+        $red = $product->Variations()->filter('GTIN', '4006381333931')->first();
+        $this->assertNotNull($red);
+        $this->assertSame((int) $product->ID, (int) $red->ProductID);
+        $this->assertSame('Red', (string) $red->AttributeValues()->first()->Value);
+
+        // Idempotent: re-running the same profile does not duplicate the variations.
+        ImportEngine::create()->run(new ImportContext($profile, 'Variation'));
+        $this->assertSame(2, (int) Product::get()->byID($product->ID)->Variations()->count());
     }
 }
