@@ -133,6 +133,53 @@ class ImportEngineTest extends SapphireTest
         $this->assertEqualsWithDelta(7.00, (float) $fresh->BasePrice, 0.001);
     }
 
+    public function testIgnoresMappingsTargetingProtectedFields(): void
+    {
+        // A feed must not be able to re-home or re-class a record: a mapping onto a fixed field (ClassName)
+        // is silently skipped, while a normal field on the same record still applies.
+        $product = $this->makeProduct('PROT-1', 'Protected', 5.00);
+        $originalClass = $product->ClassName;
+
+        $profile = ImportProfile::create();
+        $profile->Title = 'Protected fields';
+        $profile->SourceKey = 'fake';
+        $profile->Domains = 'Product';
+        $profile->WriteMode = 'upsert';
+        $profile->MissingPolicy = 'none';
+        $profile->KeyStrategy = 'sku';
+        $profile->OwnershipPreset = 'full-erp';
+        $profile->Enabled = true;
+        $profile->write();
+
+        $mappings = [['InternalItemID', 'InternalItemID'], ['ClassName', 'ClassName'], ['Title', 'Title']];
+        foreach ($mappings as $i => [$src, $tgt]) {
+            $mapping = FieldMapping::create();
+            $mapping->ProfileID = $profile->ID;
+            $mapping->Domain = 'Product';
+            $mapping->SourceField = $src;
+            $mapping->TargetField = $tgt;
+            $mapping->Transform = 'trim';
+            $mapping->Sort = $i;
+            $mapping->write();
+        }
+
+        $this->primeSource([
+            new SourceRecord('PROT-1', 'Product', [
+                'InternalItemID' => 'PROT-1',
+                'ClassName' => ProductCategory::class, // attempt to re-class the product via the feed
+                'Title' => 'Renamed',
+            ]),
+        ]);
+
+        ImportEngine::create()->run(new ImportContext($profile, 'Product'));
+
+        $fresh = Product::get()->byID($product->ID);
+        $this->assertInstanceOf(Product::class, $fresh);
+        // ClassName was NOT overwritten by the feed; a normal field (Title) still applied.
+        $this->assertSame($originalClass, $fresh->ClassName);
+        $this->assertSame('Renamed', $fresh->Title);
+    }
+
     public function testAssignsCategoryByNameCreatingItWhenMissing(): void
     {
         // Category assignment is core (ProductCategory). The brand path is guarded on silvershop-suite/brands

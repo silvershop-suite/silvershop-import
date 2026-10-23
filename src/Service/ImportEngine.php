@@ -47,6 +47,12 @@ class ImportEngine
     use Configurable;
 
     /**
+     * SilverStripe fixed/identity fields a mapping must never write (hasDatabaseField() reports them as
+     * writable). Keeps a feed value from re-homing a row onto another record or changing its class/version.
+     */
+    private const PROTECTED_FIELDS = ['ID', 'ClassName', 'RecordClassName', 'Version', 'Created', 'LastEdited'];
+
+    /**
      * Rows processed per chunk before the ORM caches are reset (bounds peak memory on big feeds).
      */
     private static int $chunk_size = 200;
@@ -492,6 +498,13 @@ class ImportEngine
         foreach ($resolved->fields as $field => $value) {
             // Pseudo-targets handled elsewhere (stock → applyStock; category/brand → relations).
             if (in_array($field, ['Quantity', 'Stock', 'Category', 'Brand'], true)) {
+                continue;
+            }
+            // Never let a mapping write SilverStripe's fixed/identity fields: hasDatabaseField() reports
+            // them as writable, so a feed value mapped (even by mistake) to ID/ClassName could re-home a
+            // row onto another record or change its class. The feed supplies values, so this stays off the
+            // table regardless of how a profile is configured.
+            if (in_array($field, self::PROTECTED_FIELDS, true)) {
                 continue;
             }
             if (!$record->hasDatabaseField($field)) {
