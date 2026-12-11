@@ -18,8 +18,9 @@ use Symfony\Component\Console\Input\InputOption;
 /**
  * CLI / HTTP runner for an import profile — the same work the recurring {@link ImportSyncJob} does, on
  * demand. A manual run is a FULL pull (authoritative); the scheduled job does the delta. {@code --dry-run}
- * stages + simulates without writing; {@code --schedule} arms the recurring job; {@code --reset-cursor}
- * clears the delta cursor so the next scheduled run re-pulls everything.
+ * stages + simulates without writing; {@code --schedule} arms the recurring job (saving the profile in the CMS and a
+ * database build do that too); {@code --reset-cursor} clears the delta cursor so the next scheduled run re-pulls
+ * everything. It works the same from cron and from the browser.
  */
 class ImportTask extends BuildTask
 {
@@ -61,8 +62,15 @@ class ImportTask extends BuildTask
         }
 
         if ($input->getOption('schedule')) {
-            ImportSyncJob::scheduleNextFor($profile);
-            $output->writeln('Recurring sync armed (per the profile interval).');
+            $planned = ImportSyncJob::scheduleNextFor($profile);
+            $output->writeln(match (true) {
+                !$profile->Enabled => 'Not scheduled: the profile is switched off.',
+                (int) $profile->ScheduleIntervalMins < 1 => 'Not scheduled: the profile is set to manual (interval 0).',
+                default => sprintf(
+                    'Recurring sync: %d domain(s) planned, the others were already waiting or are paused.',
+                    $planned
+                ),
+            });
 
             return Command::SUCCESS;
         }

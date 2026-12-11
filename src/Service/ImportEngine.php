@@ -19,12 +19,15 @@ use SilverShop\Import\Support\WriteMode;
 use SilverShop\Model\Variation\Variation;
 use SilverShop\Page\Product;
 use SilverShop\Page\ProductCategory;
+use SilverStripe\Control\Controller;
+use SilverStripe\Control\Director;
 use SilverStripe\Control\HTTPRequest;
 use SilverStripe\Control\Session;
 use SilverStripe\Core\Config\Configurable;
 use SilverStripe\Core\Injector\Injectable;
 use SilverStripe\Core\Injector\Injector;
 use SilverStripe\ORM\DataObject;
+use SilverStripe\Versioned\Versioned;
 use Throwable;
 
 /**
@@ -39,7 +42,15 @@ use Throwable;
  *
  * The §4.8 safety invariants are enforced here: a source that throws soft-fails the run (existing data is
  * kept); a full pull that returns zero records never triggers the missing-record retirement
- * (deactivate/delete) — the catalogue is never blanked off an empty/failed feed.
+ * (deactivate/delete) — the catalogue is never blanked off an empty/failed feed. Retirement only touches what this
+ * profile imported before and the source no longer sends; never a product made in the CMS or by another source.
+ *
+ * Draft and live: the engine always finds and writes products on the draft site, the way an editor does, also from
+ * the command line and whatever the caller's reading mode. A new product is published. A change to a published
+ * product goes live straight away, unless an editor has unpublished changes on it or it is not published (taken
+ * offline, or never published): then the import doesn't publish it, so their work is not made public half-done and an
+ * offline product stays offline. The change waits on the draft and the run says how many did. A row that changes
+ * nothing publishes nothing.
  */
 class ImportEngine
 {
@@ -85,6 +96,18 @@ class ImportEngine
      */
     private ?string $pendingCursor = null;
 
+    /**
+     * Every external key the source sent in this run, changed or not, for the missing-record retirement.
+     *
+     * @var array<string, true>
+     */
+    private array $seenKeys = [];
+
+    /**
+     * Products changed on the draft but not published by this run ({@see self::persistBuyable()}).
+     */
+    private int $keptAsDraft = 0;
+
     public function __construct(
         ?MappingResolver $mapping = null,
         ?BuyableResolver $buyables = null,
@@ -102,16 +125,28 @@ class ImportEngine
     }
 
     /**
-     * Run one profile + domain end to end and return the (written) run record.
+     * Run one profile + domain end to end and return the (written) run record. Works the same from the command line,
+     * a queued job and the browser: on the draft site, with a request of its own where there is none
+     * ({@see self::withRequest()}).
      */
     public function run(ImportContext $context): ImportRun
+    {
+        return self::withRequest(fn (): ImportRun => Versioned::withVersionedMode(function () use ($context): ImportRun {
+            Versioned::set_stage(Versioned::DRAFT);
+
+            return $this->runOnDraft($context);
+        }));
+    }
+
+    private function runOnDraft(ImportContext $context): ImportRun
     {
         $profile = $context->profile;
         $mode = $context->dryRun
             ? ImportRun::MODE_DRYRUN
             : ($context->isFullPull() ? ImportRun::MODE_FULL : ImportRun::MODE_DELTA);
-
-        $this->ensureSessionContext();
+        $this->seenKeys = [];
+        $this->keptAsDraft = 0;
+        $this->pendingCursor = null;
 
         $run = ImportRun::begin($profile, $context->domain, $mode, $context->triggeredBy);
         $run->write();
@@ -136,7 +171,7 @@ class ImportEngine
             return $run;
         }
 
-        $seenKeys = $this->apply($context, $run);
+        $this->apply($context, $run);
 
         // Safety invariant: never retire missing records off an empty/failed full pull.
         if (
@@ -145,7 +180,7 @@ class ImportEngine
             && $staged > 0
             && $profile->MissingPolicy !== MissingPolicy::NONE
         ) {
-            $this->retireMissing($context, $run, $seenKeys);
+            $this->retireMissing($context, $run, $this->seenKeys);
         }
 
         $this->updateCursor($context, $run);
@@ -156,26 +191,46 @@ class ImportEngine
     }
 
     /**
-     * Ensure a request + session exist before writing buyables. SilverShop's write hooks reach price /
-     * currency code ({@code sellingPrice()} → {@code ShopTools::getSession()}), which needs an
-     * {@link HTTPRequest} with a {@link Session}; in a bare CLI / queued-job context there is none, so
-     * Injector tries to construct an HTTPRequest with no arguments and throws. Register a minimal one when
-     * absent; leave a real HTTP request untouched.
+     * Do something that needs a request, also where there is none. SilverShop's write hooks reach price / currency
+     * code ({@code sellingPrice()} → {@code ShopTools::getSession()}), which needs an {@link HTTPRequest} with a
+     * {@link Session}; on the command line (a cron job) there is none and asking for a price throws. The request has
+     * the address of the site, for links made on the way. A real request (the browser) is used as it is, and
+     * everything is as it was afterwards, for the other jobs in the same run.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
      */
-    private function ensureSessionContext(): void
+    public static function withRequest(callable $callback): mixed
     {
-        try {
-            $request = Injector::inst()->get(HTTPRequest::class);
-            if ($request instanceof HTTPRequest && $request->getSession() instanceof Session) {
-                return;
-            }
-        } catch (Throwable $e) {
-            // No request registered (CLI) — fall through and create one.
+        $injector = Injector::inst();
+        $current = $injector->has(HTTPRequest::class) ? $injector->get(HTTPRequest::class) : null;
+        if (Controller::curr() || ($current instanceof HTTPRequest && $current->hasSession())) {
+            return $callback();
         }
 
+        $baseURL = Director::absoluteBaseURL();
         $request = new HTTPRequest('GET', '/');
         $request->setSession(new Session([]));
-        Injector::inst()->registerService($request, HTTPRequest::class);
+        $scheme = parse_url($baseURL, PHP_URL_SCHEME);
+        $host = parse_url($baseURL, PHP_URL_HOST);
+        $port = parse_url($baseURL, PHP_URL_PORT);
+        if (is_string($scheme) && $scheme !== '') {
+            $request->setScheme(strtolower($scheme));
+        }
+        if (is_string($host) && $host !== '') {
+            $request->addHeader('Host', $host . (is_int($port) ? ':' . $port : ''));
+        }
+        $injector->registerService($request, HTTPRequest::class);
+        try {
+            return $callback();
+        } finally {
+            if ($current instanceof HTTPRequest) {
+                $injector->registerService($current, HTTPRequest::class);
+            } else {
+                $injector->unregisterNamedObject(HTTPRequest::class);
+            }
+        }
     }
 
     /**
@@ -201,6 +256,7 @@ class ImportEngine
                 continue;
             }
             $seen++;
+            $this->seenKeys[$record->externalKey] = true;
 
             $hash = ImportStagingRecord::canonicalHash($record->fields);
             $row = ImportStagingRecord::get()->filter([
@@ -245,15 +301,12 @@ class ImportEngine
     }
 
     /**
-     * PHASE 2 — apply every pending staging row for this profile + domain. Returns the set of external keys
-     * seen (applied or skipped), used by the missing-record retirement pass.
-     *
-     * @return array<string, true>
+     * PHASE 2 — apply every pending staging row for this profile + domain. A row that fails is marked failed and
+     * the rest go on.
      */
-    private function apply(ImportContext $context, ImportRun $run): array
+    private function apply(ImportContext $context, ImportRun $run): void
     {
         $profile = $context->profile;
-        $seenKeys = [];
         $chunk = 0;
         $chunkSize = max(1, (int) static::config()->get('chunk_size'));
 
@@ -265,18 +318,14 @@ class ImportEngine
 
         foreach ($pending as $row) {
             /** @var ImportStagingRecord $row */
-            $seenKeys[$row->ExternalKey] = true;
-
-            $record = new SourceRecord($row->ExternalKey, $row->Domain, $row->fieldsArray(), $row->SourceTimestamp);
-            $resolved = $this->mapping->resolve($profile, $record);
-
-            if (!$resolved->isValid()) {
-                $this->fail($run, $row, $resolved->errorSummary(), $context->dryRun);
-                continue;
-            }
-
             try {
-                $this->applyRecord($context, $run, $row, $resolved);
+                $record = new SourceRecord($row->ExternalKey, $row->Domain, $row->fieldsArray(), $row->SourceTimestamp);
+                $resolved = $this->mapping->resolve($profile, $record);
+                if ($resolved->isValid()) {
+                    $this->applyRecord($context, $run, $row, $resolved);
+                } else {
+                    $this->fail($run, $row, $resolved->errorSummary(), $context->dryRun);
+                }
             } catch (Throwable $e) {
                 $this->fail($run, $row, $e->getMessage(), $context->dryRun);
             }
@@ -285,8 +334,6 @@ class ImportEngine
                 DataObject::reset();
             }
         }
-
-        return $seenKeys;
     }
 
     /**
@@ -571,43 +618,99 @@ class ImportEngine
     }
 
     /**
-     * Persist a buyable, publishing it when it is a versioned page (Product).
+     * Save a buyable on the draft, and publish it when that is safe: a new product, or a change to a published
+     * product without unpublished changes of an editor. Otherwise the change waits on the draft ({@see
+     * self::$keptAsDraft}). A buyable without draft and live (a Variation) is simply saved.
      */
     private function persistBuyable(DataObject $record): void
     {
-        $record->write();
-        if ($record->hasMethod('publishRecursive')) {
-            $record->publishRecursive();
-        }
-    }
+        $isNew = !$record->isInDB();
+        $hasStages = $record->hasExtension(Versioned::class) && $record->hasStages();
+        if ($isNew || !$hasStages) {
+            $record->write();
+            if ($isNew && $hasStages && $record->hasMethod('publishRecursive')) {
+                $record->publishRecursive();
+            }
 
-    /**
-     * Retire buyables of this domain that were absent from a full pull, per the profile's MissingPolicy.
-     */
-    private function retireMissing(ImportContext $context, ImportRun $run, array $seenKeys): void
-    {
-        $class = match ($context->domain) {
-            Domain::VARIATION => Variation::class,
-            Domain::PRODUCT, Domain::PRICE, Domain::STOCK => Product::class,
-            default => null,
-        };
-        if ($class === null) {
             return;
         }
 
+        $isChanged = $record->isChanged(null, DataObject::CHANGE_VALUE);
+        $mayGoLive = $record->isPublished() && !$record->isModifiedOnDraft();
+        $record->write();
+        if (!$isChanged) {
+            return;
+        }
+        if ($mayGoLive) {
+            $record->publishRecursive();
+
+            return;
+        }
+        $this->keptAsDraft++;
+    }
+
+    /**
+     * Retire what this profile imported before for this domain and the source no longer sends, per the profile's
+     * MissingPolicy. Only buyables an earlier run of this profile wrote (its applied staging rows): never a product
+     * made in the CMS or imported by another profile, and whatever key the source uses (a SKU or an EAN). Deactivating
+     * reaches the live site the same way an update does ({@see self::persistBuyable()}); deleting archives a product,
+     * so it is gone from the live site too.
+     *
+     * @param array<string, true> $seenKeys every key the source sent in this full pull
+     */
+    private function retireMissing(ImportContext $context, ImportRun $run, array $seenKeys): void
+    {
         $policy = (string) $context->profile->MissingPolicy;
-        foreach ($class::get() as $buyable) {
-            /** @var DataObject $buyable */
-            $key = (string) $buyable->InternalItemID;
-            if ($key === '' || isset($seenKeys[$key])) {
+        $rows = ImportStagingRecord::get()->filter([
+            'ProfileID' => (int) $context->profile->ID,
+            'Domain' => $context->domain,
+            'Status' => RecordStatus::APPLIED,
+            'TargetID:GreaterThan' => 0,
+        ]);
+
+        foreach ($rows as $row) {
+            /** @var ImportStagingRecord $row */
+            if (isset($seenKeys[(string) $row->ExternalKey])) {
                 continue;
             }
-            if ($policy === MissingPolicy::DELETE) {
-                $this->logLine($run, null, ImportRunLine::ACTION_DELETE, $key, '', '', false, $context->domain, $key);
-                $buyable->delete();
-            } else {
-                $this->stock->deactivate($buyable);
-                $this->logLine($run, null, ImportRunLine::ACTION_DEACTIVATE, $key, '', '', false, $context->domain, $key);
+            $buyable = $row->Target();
+            if (!($buyable instanceof Product || $buyable instanceof Variation) || !$buyable->exists()) {
+                continue;
+            }
+            $key = (string) $row->ExternalKey;
+
+            try {
+                if ($policy === MissingPolicy::DELETE) {
+                    $this->logLine($run, null, ImportRunLine::ACTION_DELETE, $key, '', '', false, $context->domain, $key);
+                    if ($buyable->hasMethod('doArchive') && $buyable->hasStages()) {
+                        $buyable->doArchive();
+                    } else {
+                        $buyable->delete();
+                    }
+                } elseif ($buyable->hasDatabaseField('AllowPurchase')) {
+                    if (!$buyable->getField('AllowPurchase')) {
+                        continue;
+                    }
+                    $buyable->setField('AllowPurchase', false);
+                    $this->persistBuyable($buyable);
+                    $this->logLine($run, null, ImportRunLine::ACTION_DEACTIVATE, $key, '', '', false, $context->domain, $key);
+                } else {
+                    $this->stock->deactivate($buyable);
+                    $this->logLine($run, null, ImportRunLine::ACTION_DEACTIVATE, $key, '', '', false, $context->domain, $key);
+                }
+            } catch (Throwable $e) {
+                $run->NumFailed = (int) $run->NumFailed + 1;
+                $this->logLine(
+                    $run,
+                    null,
+                    ImportRunLine::ACTION_FAIL,
+                    $key,
+                    '',
+                    'Could not retire: ' . $e->getMessage(),
+                    false,
+                    $context->domain,
+                    $key
+                );
             }
         }
     }
@@ -714,7 +817,7 @@ class ImportEngine
 
     private function summarise(ImportRun $run, int $staged): string
     {
-        return sprintf(
+        $summary = sprintf(
             'Staged %d; created %d, updated %d, skipped %d, failed %d.',
             $staged,
             (int) $run->NumCreated,
@@ -722,5 +825,13 @@ class ImportEngine
             (int) $run->NumSkipped,
             (int) $run->NumFailed
         );
+        if ($this->keptAsDraft > 0) {
+            $summary .= sprintf(
+                ' %d not published: an editor has unpublished changes on them, or they are not published.',
+                $this->keptAsDraft
+            );
+        }
+
+        return $summary;
     }
 }

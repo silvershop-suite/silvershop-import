@@ -183,15 +183,47 @@ sake tasks:SilverShop-Import-Run --profile=<id-or-key> --dry-run
 # only one domain
 sake tasks:SilverShop-Import-Run --profile=<id-or-key> --domain=Stock
 
-# arm the recurring background sync (per ScheduleIntervalMins)
+# start the background sync now (saving the profile with an interval does this too)
 sake tasks:SilverShop-Import-Run --profile=<id-or-key> --schedule
 ```
 
-The recurring job runs on `symbiote/silverstripe-queuedjobs`; process the queue from OS cron:
+### Background sync
+
+A profile with **Minutes between background runs** (`ScheduleIntervalMins`) above 0 syncs on its own: one run per
+domain, every interval, as a delta pull. It starts when the profile is saved, and a database build (`dev/build`)
+starts it again when it is gone, for example after an error. Each run plans the next one before it starts, so one
+that fails doesn't stop the sync. A run paused in the CMS (*Jobs*) stays paused; switch the profile off or set the
+interval to 0 to stop it. Finished runs are removed from the list of jobs after `ImportSyncJob.keep_finished_days`
+(7); the import history itself is under *Imports* → *Import runs*.
+
+The runs are queued jobs (`symbiote/silverstripe-queuedjobs`); the queue is processed from OS cron, every minute:
 
 ```
-*/1 * * * * php /path/to/site/vendor/bin/sake tasks:ProcessJobQueue
+* * * * * php /path/to/site/vendor/bin/sake tasks:ProcessJobQueueTask
 ```
+
+Run it from cron as the web server's user, and set `SS_BASE_URL` in `.env` (links made during an import, for
+example by a search index, need the address of the site).
+
+> **1.1 and earlier:** a background sync stopped after one round (with two or more domains, each domain ran every
+> other interval). After updating, run `dev/build` once: it starts every scheduled profile again.
+
+### Draft and live
+
+An import finds and writes products on the draft, the way an editor does, also from cron. A **new** product is
+published. A **change** to a published product goes live straight away, unless an editor has unpublished changes on
+it, or it is not published (taken offline, or never published): then the import doesn't publish it, so an editor's
+work is not made public half-done and an offline product stays offline. The change waits on the draft until the next
+publish, and the run summary says how many did. A row that changes nothing publishes nothing. Variations have no
+draft (in SilverShop they are saved straight away), and stock is not versioned.
+
+### Records that disappear from the source
+
+On a full pull (a manual run, or a background run without a cursor) the profile's **Missing policy** applies to what
+this profile imported before and the source no longer sends: `deactivate` (default) switches *Allow purchase* off,
+`delete` archives the product (it is gone from the live site too), `none` leaves it. Only products and variations an
+earlier run of this profile wrote are touched, never a product made in the CMS or by another profile. A full pull that
+returns nothing retires nothing.
 
 ---
 

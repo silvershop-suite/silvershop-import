@@ -4,14 +4,18 @@ declare(strict_types=1);
 
 namespace SilverShop\Import\Model;
 
+use Psr\Log\LoggerInterface;
+use SilverShop\Import\Job\ImportSyncJob;
 use SilverShop\Import\Registry\ImportSourceRegistry;
 use SilverShop\Import\Source\ImportSource;
 use SilverShop\Import\Support\Domain;
+use SilverStripe\Core\Injector\Injector;
 use SilverStripe\Forms\CheckboxSetField;
 use SilverStripe\Forms\DropdownField;
 use SilverStripe\Forms\FieldList;
 use SilverStripe\ORM\DataObject;
 use SilverStripe\ORM\DataList;
+use SilverStripe\ORM\DB;
 
 /**
  * The unit of import configuration — Akeneo's *job instance* / WP-All-Import's *template*. Bundles the
@@ -82,6 +86,53 @@ class ImportProfile extends DataObject
         'Title',
         'SourceKey',
     ];
+
+    /**
+     * Start the background sync of every switched-on profile with an interval when it isn't there: never started,
+     * stopped by an error, or the job of 1.1 that only ran once. Not when somebody paused it in the CMS.
+     */
+    public function requireDefaultRecords(): void
+    {
+        parent::requireDefaultRecords();
+
+        if (static::class !== self::class) {
+            return;
+        }
+        $planned = 0;
+        foreach (ImportProfile::get()->filter(['Enabled' => true, 'ScheduleIntervalMins:GreaterThan' => 0]) as $profile) {
+            $planned += $profile->startSync(true);
+        }
+        if ($planned > 0) {
+            DB::alteration_message(sprintf('Import: %d background sync(s) planned', $planned), 'created');
+        }
+    }
+
+    /**
+     * Saving a profile with an interval starts its background sync, should it not be there.
+     */
+    protected function onAfterWrite(): void
+    {
+        parent::onAfterWrite();
+
+        $this->startSync();
+    }
+
+    /**
+     * Plan the background sync unless it already is. Never in the way of a save or a build.
+     */
+    protected function startSync(bool $soon = false): int
+    {
+        try {
+            return ImportSyncJob::scheduleNextFor($this, $soon);
+        } catch (\Throwable $error) {
+            Injector::inst()->get(LoggerInterface::class)->error(
+                sprintf('Import: the background sync of profile #%d could not be planned: %s', $this->ID, $error->getMessage()),
+                ['exception' => $error]
+            );
+
+            return 0;
+        }
+    }
 
     /**
      * The configured source instance from the registry, or null when its key isn't registered (no
